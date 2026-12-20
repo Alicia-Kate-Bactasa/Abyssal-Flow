@@ -8,6 +8,7 @@ import * as Haptics from "expo-haptics";
 import { Tabs } from "expo-router";
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Animated,
   Image,
   Modal,
@@ -537,6 +538,7 @@ function AddModal({
     replacePeriodDates, // REPLACES: setPeriodDatesForMonth + recalcPredictions
     logMoodSymptoms,
     getSelectedLogDate,
+    getLogsForDate,
   } = useCycleData();
 
   const [viewYear, setViewYear] = useState(INITIAL_YEAR);
@@ -551,9 +553,12 @@ function AddModal({
       const today = new Date();
       setViewYear(today.getFullYear());
       setViewMonth(today.getMonth());
-      setSelectedMoods([]);
-      setSelectedSymptoms([]);
+      // Start from what is already logged, so saving does not erase it.
+      const existing = getLogsForDate(getSelectedLogDate() ?? today);
+      setSelectedMoods(existing?.moods ?? []);
+      setSelectedSymptoms(existing?.symptoms ?? []);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
 
   const initialDaysRef = useRef<number[]>([]);
@@ -613,7 +618,12 @@ function AddModal({
     // replacePeriodDates does the optimistic state update, recalcPredictions,
     // AND the Supabase write — all with the write-lock held so fetchRemoteCycles
     // cannot race and wipe the state mid-save.
-    await replacePeriodDates(next);
+    try {
+      await replacePeriodDates(next);
+    } catch {
+      Alert.alert("Save failed", "Could not sync your dates. Please try again.");
+      return;
+    }
 
     setSavedDays(draftDays);
     onClose();

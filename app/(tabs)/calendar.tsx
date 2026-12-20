@@ -14,6 +14,7 @@ import React, {
   useState,
 } from "react";
 import {
+  Alert,
   Animated,
   Dimensions,
   FlatList,
@@ -345,7 +346,9 @@ export default function CalendarScreen() {
 
     // replacePeriodDates handles both the optimistic state update
     // AND the Supabase write — no separate recalcPredictions call needed.
-    replacePeriodDates(next);
+    replacePeriodDates(next).catch(() => {
+      Alert.alert("Save failed", "Could not sync your dates. Please try again.");
+    });
 
     // NOTE: isDirtyRef is NOT cleared here. It is cleared in the useEffect
     // above once periodDates in the store reflects pendingSaveRef.current.

@@ -5,7 +5,14 @@ import {
 } from "@/hooks/use-cycle-store";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useFocusEffect } from "expo-router";
+import React, {
+    useCallback,
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+} from "react";
 import {
     Animated,
     Dimensions,
@@ -267,22 +274,12 @@ export default function InsightsScreen() {
   const [selectedDate, setSelectedDate] = useState<Date>(new Date());
   const [currentViewDate, setCurrentViewDate] = useState<Date>(new Date());
 
-  // When period data changes, default the selection to the latest recorded period start
-  useEffect(() => {
-    const latest = getLatestPeriodStart();
-    if (latest) {
-      setSelectedDate(latest);
-      setCurrentViewDate(new Date(latest.getFullYear(), latest.getMonth(), 1));
-    }
-  }, [getLatestPeriodStart, periodDates]);
-
-  useEffect(() => {
-    try {
-      if (setSelectedLogDate) setSelectedLogDate(selectedDate);
-    } catch {
-      // ignore
-    }
-  }, [selectedDate, setSelectedLogDate]);
+  useFocusEffect(
+    useCallback(() => {
+      setSelectedLogDate(selectedDate);
+      return () => setSelectedLogDate(null);
+    }, [selectedDate, setSelectedLogDate]),
+  );
 
   const cycleStats = getCycleStats();
   const selectedLog = getLogsForDate(selectedDate);

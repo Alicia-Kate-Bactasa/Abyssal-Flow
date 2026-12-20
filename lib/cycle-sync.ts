@@ -67,34 +67,6 @@ const decodeRowSource = (source: string | null) => {
   }
 };
 
-const buildStoredRows = (
-  periodDates: Record<string, true>,
-  logs: Record<string, LogEntry>,
-) => {
-  const rows = new Map<string, DayRecord>();
-
-  Object.keys(periodDates).forEach((dateKey) => {
-    rows.set(dateKey, { period: true });
-  });
-
-  Object.entries(logs).forEach(([dateKey, entry]) => {
-    rows.set(dateKey, {
-      ...(rows.get(dateKey) ?? {}),
-      moods: entry.moods,
-      symptoms: entry.symptoms,
-    });
-  });
-
-  // 2. We send "manual" to keep the Bouncer happy, and send the moods/symptoms
-  // directly to your brand new columns!
-  return Array.from(rows.entries()).map(([log_date, record]) => ({
-    log_date,
-    source: "manual",
-    moods: record.moods ?? [],
-    symptoms: record.symptoms ?? [],
-  }));
-};
-
 const safeAuthUserId = async () => {
   const user = await getCachedAuthUser();
   return user?.id ?? null;
@@ -212,59 +184,20 @@ export async function loadCycleSnapshot() {
   };
 }
 
-export async function saveCycleSnapshot(
-  periodDates: Record<string, true>,
-  logs: Record<string, LogEntry>,
-) {
+// Writes a single day. Other days are never touched.
+export async function saveDayLog(dateKey: string, entry: LogEntry) {
   const userId = await safeAuthUserId();
-  if (!userId) return; // Silent fail if not logged in
+  if (!userId) return;
 
-  const rows = buildStoredRows(periodDates, logs);
-  const { data: existingRows, error: loadError } = await supabaseClient
-    .from("period_logs")
-    .select("log_date")
-    .eq("user_id", userId);
-
-  if (loadError) {
-    console.error("Failed to read period logs before save:", loadError.message);
-    return;
-  }
-
-  // 5. We map the data straight into your new columns!
-  const { error: upsertError } = rows.length
-    ? await supabaseClient.from("period_logs").upsert(
-        rows.map((row) => ({
-          user_id: userId,
-          log_date: row.log_date,
-          source: row.source,
-          moods: row.moods,
-          symptoms: row.symptoms,
-        })),
-        { onConflict: "user_id,log_date" },
-      )
-    : { error: null };
-
-  if (upsertError) {
-    console.error("Failed to save period logs:", upsertError.message);
-    return;
-  }
-
-  const currentKeys = new Set(rows.map((row) => row.log_date));
-  const staleKeys = (existingRows ?? [])
-    .map((row) => row.log_date)
-    .filter((logDate) => !currentKeys.has(logDate));
-
-  if (!staleKeys.length) return;
-
-  const { error: deleteError } = await supabaseClient
-    .from("period_logs")
-    .delete()
-    .eq("user_id", userId)
-    .in("log_date", staleKeys);
-
-  if (deleteError) {
-    console.error("Failed to prune stale period logs:", deleteError.message);
-  }
+  const { error } = await supabaseClient.from("period_logs").upsert(
+    {
+      user_id: userId,
+      log_date: dateKey,
+      source: "manual",
+      moods: entry.moods,
+      symptoms: entry.symptoms,
+    },
+    { onConflict: "user_id,log_date" },
+  );
+  if (error) throw error;
 }
-
-export const trackerLookupIds = {};

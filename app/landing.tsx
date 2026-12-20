@@ -308,7 +308,7 @@ export default function LandingScreen() {
   const {
     periodDates,
     togglePeriodDate,
-    replacePeriodDates,
+    resetStore,
     fetchRemoteCycles,
     profile,
     setCycleLength,
@@ -506,7 +506,8 @@ export default function LandingScreen() {
     const yy = Number(parts[2]);
     const currentTwo = new Date().getFullYear() % 100;
     const fullYear = yy <= currentTwo ? 2000 + yy : 1900 + yy;
-    const iso = new Date(fullYear, m - 1, d).toISOString().slice(0, 10);
+    // Local date: toISOString() would shift it a day east of UTC.
+    const iso = formatDateKey(new Date(fullYear, m - 1, d));
     return iso;
   }
 
@@ -567,7 +568,7 @@ export default function LandingScreen() {
       await submitOnboarding(payload as any);
       // Refresh authoritative cycles from server so predictions use only saved data
       try {
-        await fetchRemoteCycles();
+        await fetchRemoteCycles(true);
       } catch {
         // ignore
       }
@@ -580,16 +581,10 @@ export default function LandingScreen() {
     }
   }
 
-  // Ensure onboarding starts with a clean slate (no leftover dates from previous user)
+  // Start onboarding with a clean slate. Memory only: saved history is kept.
   useEffect(() => {
-    try {
-      replacePeriodDates([]);
-    } catch {
-      // ignore
-    }
-    // run only on mount; avoid depending on `replacePeriodDates` identity
-    // which can change during render and cause effect loops.
-  }, []);
+    resetStore();
+  }, [resetStore]);
 
   // ── Step title & subtitle ───────────────────────────────────────────────────
   const stepMeta: Record<number, { title: string; subtitle?: string }> = {
