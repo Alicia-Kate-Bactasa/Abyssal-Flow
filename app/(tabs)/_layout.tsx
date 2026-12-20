@@ -579,10 +579,16 @@ function AddModal({
   const hasLogSelection =
     selectedMoods.length > 0 || selectedSymptoms.length > 0;
 
-  const handleToggleDay = (day: number) =>
+  const handleToggleDay = (day: number) => {
+    const key = formatDateKey(new Date(viewYear, viewMonth, day));
+    if (key > formatDateKey(new Date())) {
+      Alert.alert("Not yet", "You can only log days up to today.");
+      return;
+    }
     setDraftDays((prev) =>
       prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day],
     );
+  };
 
   const handlePrevMonth = () => {
     if (viewMonth === 0) {
@@ -645,6 +651,10 @@ function AddModal({
   const handleLog = () => {
     const sel = getSelectedLogDate();
     const target = sel ?? new Date();
+    if (formatDateKey(target) > formatDateKey(new Date())) {
+      Alert.alert("Not yet", "You can only log days up to today.");
+      return;
+    }
     logMoodSymptoms(target, selectedMoods, selectedSymptoms);
     setSelectedMoods([]);
     setSelectedSymptoms([]);

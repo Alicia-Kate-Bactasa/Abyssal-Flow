@@ -401,7 +401,9 @@ export default function LandingScreen() {
 
   // ── Calendar helpers (Step 8) ───────────────────────────────────────────────
   const toggleDate = (day: number) => {
-    togglePeriodDate(new Date(calendarYear, currentMonth, day));
+    const date = new Date(calendarYear, currentMonth, day);
+    if (formatDateKey(date) > formatDateKey(new Date())) return;
+    togglePeriodDate(date);
   };
   const isDateSelected = (day: number) =>
     !!periodDates[formatDateKey(new Date(calendarYear, currentMonth, day))];

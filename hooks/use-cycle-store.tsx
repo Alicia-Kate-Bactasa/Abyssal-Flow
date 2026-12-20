@@ -9,6 +9,14 @@ import React, {
   useRef,
   useState,
 } from "react";
+import {
+  computeCycle,
+  type CycleSummary,
+  DEFAULT_CYCLE_LENGTH,
+  formatDateKey,
+  MAX_CYCLE_LENGTH,
+  MIN_CYCLE_LENGTH,
+} from "../lib/cycle-stats";
 import { loadCycleSnapshot, saveDayLog } from "../lib/cycle-sync";
 
 export type LogEntry = {
@@ -38,7 +46,6 @@ type CycleDataContextValue = {
   togglePeriodDate: (date: Date) => void;
   replacePeriodDates: (newDates: Record<string, true>) => Promise<void>;
   setPeriodDatesForMonth: (year: number, month: number, days: number[]) => void;
-  recalcPredictions: (dates?: Record<string, true>) => void;
   logMoodSymptoms: (date: Date, moods: string[], symptoms: string[]) => void;
   updateProfile: (patch: Partial<CycleProfile>) => void;
   setCycleLength: (length: number) => void;
@@ -61,8 +68,7 @@ type CycleDataContextValue = {
   logModalRequestCount: number;
   requestLogModal: () => void;
   predictedStarts: string[];
-  missedPredictedStarts: Record<string, true>;
-  isDateInMissedPredictedWindow: (date: Date) => boolean;
+  cycle: CycleSummary;
   resetStore: () => void;
   fetchRemoteCycles: (force?: boolean) => Promise<void>;
   logNewCycle: (
@@ -70,15 +76,11 @@ type CycleDataContextValue = {
     endDate?: string | Date,
   ) => Promise<void>;
   daysLate: number;
-  predictionStatus: string;
 };
 
 const CycleDataContext = createContext<CycleDataContextValue | null>(null);
 
-const pad2 = (value: number) => String(value).padStart(2, "0");
-
-export const formatDateKey = (date: Date) =>
-  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+export { formatDateKey };
 
 export const parseDateKey = (key: string) => {
   const [year, month, day] = key.split("-").map((part) => Number(part));
@@ -92,30 +94,6 @@ const sortDateKeys = (keys: string[]) =>
   [...keys].sort(
     (a, b) => parseDateKey(a).getTime() - parseDateKey(b).getTime(),
   );
-
-export const buildPeriodRuns = (keys: string[]) => {
-  const sorted = sortDateKeys(keys);
-  const runs: string[][] = [];
-  let current: string[] = [];
-
-  for (const key of sorted) {
-    if (!current.length) {
-      current.push(key);
-      continue;
-    }
-    const prev = parseDateKey(current[current.length - 1]);
-    const next = parseDateKey(key);
-    const diff = (next.getTime() - prev.getTime()) / (1000 * 60 * 60 * 24);
-    if (diff === 1) {
-      current.push(key);
-    } else {
-      runs.push(current);
-      current = [key];
-    }
-  }
-  if (current.length) runs.push(current);
-  return runs;
-};
 
 // Splits dates into runs of consecutive days, one database row each.
 const toStorageRanges = (keys: string[]) => {
@@ -135,58 +113,6 @@ const toStorageRanges = (keys: string[]) => {
   return ranges;
 };
 
-const defaultCycleLength = 28;
-const defaultPeriodLength = 5;
-
-const isValidCycleInterval = (days: number) => days >= 21 && days <= 35;
-
-const average = (values: number[]) =>
-  Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
-
-const calculateCycleLength = (starts: Date[], baseLength: number) => {
-  if (starts.length < 2) return baseLength;
-
-  const intervals = starts
-    .slice(1)
-    .map((date, idx) =>
-      Math.round(
-        (date.getTime() - starts[idx].getTime()) / (1000 * 60 * 60 * 24),
-      ),
-    )
-    .filter((days) => days > 0);
-
-  const validIntervals = intervals.filter(isValidCycleInterval);
-  if (!validIntervals.length) return baseLength;
-
-  if (starts.length === 2) {
-    return average([baseLength, validIntervals[0]]);
-  }
-
-  if (starts.length === 3) {
-    return average([baseLength, ...validIntervals.slice(0, 2)]);
-  }
-
-  const recent = validIntervals.slice(-6);
-  return recent.length ? average(recent) : baseLength;
-};
-
-const calculateStdDev = (values: number[], mean: number) => {
-  if (!values.length) return 0;
-  const variance =
-    values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
-  return Math.sqrt(variance);
-};
-
-const getIntervalsFromStarts = (starts: Date[]) =>
-  starts
-    .slice(1)
-    .map((date, idx) =>
-      Math.round(
-        (date.getTime() - starts[idx].getTime()) / (1000 * 60 * 60 * 24),
-      ),
-    )
-    .filter((days) => days > 0);
-
 const defaultProfile: CycleProfile = {
   nickname: "",
   birthday: "",
@@ -198,20 +124,13 @@ const defaultProfile: CycleProfile = {
   symptoms: [],
   moods: [],
   comfortFood: [],
-  cycleLength: defaultCycleLength,
+  cycleLength: DEFAULT_CYCLE_LENGTH,
 };
 
 export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   const [periodDates, setPeriodDates] = useState<Record<string, true>>({});
-  const [predictedDates, setPredictedDates] = useState<Record<string, true>>(
-    {},
-  );
   const [logs, setLogs] = useState<Record<string, LogEntry>>({});
   const [profile, setProfile] = useState<CycleProfile>(defaultProfile);
-  const [daysLate, setDaysLate] = useState<number>(0);
-  const [predictionStatus, setPredictionStatus] = useState<string>("");
-  const [predictedStarts, setPredictedStarts] = useState<string[]>([]);
-  const [missedPredictedStarts] = useState<Record<string, true>>({});
   const [selectedLogDate, setSelectedLogDateState] = useState<Date | null>(
     null,
   );
@@ -232,8 +151,6 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   const resetStore = useCallback(() => {
     hasLocalDraftRef.current = false;
     setPeriodDates({});
-    setPredictedDates({});
-    setPredictedStarts([]);
     setLogs({});
     setProfile(defaultProfile);
   }, []);
@@ -261,97 +178,20 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
     setLogModalRequestCount((count) => count + 1);
   }, []);
 
-  const recalcPredictions = useCallback(
-    (dates?: Record<string, true>) => {
-      const activeDates = dates ?? periodDates;
-      const periodKeys = Object.keys(activeDates);
-      const runs = buildPeriodRuns(periodKeys);
-      const starts = runs.map((run) => parseDateKey(run[0]));
-
-      if (!starts.length) {
-        setPredictedDates({});
-        setPredictedStarts([]);
-        return;
-      }
-
-      const baseCycleLength = profile.cycleLength || defaultCycleLength;
-      const diffs = getIntervalsFromStarts(starts);
-      const validDiffs = diffs.filter(isValidCycleInterval);
-      const targetCycleLength = calculateCycleLength(starts, baseCycleLength);
-
-      let avgPeriodLength = defaultPeriodLength;
-      if (runs.length) {
-        avgPeriodLength = Math.round(
-          runs.reduce((sum, run) => sum + run.length, 0) / runs.length,
-        );
-      }
-
-      const stdDev = calculateStdDev(
-        validDiffs.slice(-6),
-        validDiffs.length ? average(validDiffs.slice(-6)) : targetCycleLength,
-      );
-      let isIrregular = stdDev >= 7;
-      const isModeratelyIrregular = stdDev > 3 && stdDev < 7;
-
-      const selfReportedIrregular =
-        !!profile.cycleRegularity &&
-        (profile.cycleRegularity.toLowerCase() === "irregular" ||
-          profile.cycleRegularity.toLowerCase() === "unsure");
-      if (selfReportedIrregular) isIrregular = true;
-
-      const lastStart = starts[starts.length - 1];
-      const nextPredictions: Record<string, true> = {};
-      const nextPredictedStarts: string[] = [];
-      const monthsAhead = 18;
-      let cursor = new Date(lastStart);
-
-      const windowSize = isIrregular
-        ? 7
-        : isModeratelyIrregular || selfReportedIrregular
-          ? 5
-          : 1;
-
-      for (let i = 0; i < monthsAhead; i += 1) {
-        cursor = new Date(
-          cursor.getFullYear(),
-          cursor.getMonth(),
-          cursor.getDate() + targetCycleLength,
-        );
-
-        nextPredictedStarts.push(formatDateKey(cursor));
-
-        if (windowSize <= 1) {
-          for (let day = 0; day < avgPeriodLength; day += 1) {
-            const predicted = new Date(
-              cursor.getFullYear(),
-              cursor.getMonth(),
-              cursor.getDate() + day,
-            );
-            nextPredictions[formatDateKey(predicted)] = true;
-          }
-        } else {
-          const half = Math.floor((windowSize - 1) / 2);
-          for (let offset = -half; offset <= half; offset += 1) {
-            for (let day = 0; day < avgPeriodLength; day += 1) {
-              const predicted = new Date(
-                cursor.getFullYear(),
-                cursor.getMonth(),
-                cursor.getDate() + offset + day,
-              );
-              nextPredictions[formatDateKey(predicted)] = true;
-            }
-          }
-        }
-      }
-      setPredictedDates(nextPredictions);
-      setPredictedStarts(nextPredictedStarts);
-    },
-    [
-      periodDates,
-      profile.cycleLength,
-      profile.cycleRegularity,
-    ],
+  // Everything derived from the logged days is computed here, once.
+  const todayKey = formatDateKey(new Date());
+  const cycle = useMemo(
+    () =>
+      computeCycle(periodDates, {
+        today: todayKey,
+        baseCycleLength: profile.cycleLength || DEFAULT_CYCLE_LENGTH,
+        selfReportedIrregular: ["irregular", "unsure"].includes(
+          profile.cycleRegularity?.toLowerCase() ?? "",
+        ),
+      }),
+    [periodDates, todayKey, profile.cycleLength, profile.cycleRegularity],
   );
+  const { predictedDates, predictedStarts, daysLate } = cycle;
 
   // ─── replacePeriodDates ─────────────────────────────────────────────────────
   // Single source of truth for all period-date mutations that need cloud sync.
@@ -364,7 +204,6 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       hasLocalDraftRef.current = false;
 
       setPeriodDates(newDates);
-      recalcPredictions(newDates);
 
       const persist = async () => {
         const user = await getCachedAuthUser();
@@ -414,7 +253,7 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
         saveInFlightRef.current = pendingSavesRef.current > 0;
       }
     },
-    [recalcPredictions],
+    [],
   );
 
   // ─── logNewCycle ────────────────────────────────────────────────────────────
@@ -424,7 +263,7 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
         const toIso = (d: string | Date) => {
           const dt = typeof d === "string" ? new Date(d + "T00:00:00") : d;
           dt.setHours(0, 0, 0, 0);
-          return `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`;
+          return formatDateKey(dt);
         };
 
         const startIso = toIso(startDate);
@@ -494,13 +333,12 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       });
 
       setPeriodDates(next);
-      recalcPredictions(next);
     } catch (err) {
       console.error("Error fetching period cycles:", err);
     } finally {
       fetchInFlightRef.current = false;
     }
-  }, [recalcPredictions]);
+  }, []);
 
   // Profile and mood/symptom logs. Reloaded on every sign-in, not just on mount.
   const loadSnapshot = useCallback(async () => {
@@ -587,103 +425,6 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
     [predictedDates],
   );
 
-  useEffect(() => {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    // 1. Check if we missed a predicted start date (The user is late!)
-    const missedKeys = Object.keys(missedPredictedStarts).sort(
-      (a, b) => parseDateKey(b).getTime() - parseDateKey(a).getTime(),
-    );
-
-    if (missedKeys.length > 0) {
-      const mostRecentMiss = parseDateKey(missedKeys[0]);
-      const diff = Math.floor(
-        (today.getTime() - mostRecentMiss.getTime()) / (1000 * 60 * 60 * 24),
-      );
-
-      if (diff > 0) {
-        setPredictionStatus(`${diff} Days Late`);
-        setDaysLate(diff);
-        return; // Stop here, don't calculate upcoming dates!
-      }
-    }
-
-    // 2. If not late, calculate normal upcoming dates
-    const keys = Object.keys(predictedDates).sort(
-      (a, b) => parseDateKey(a).getTime() - parseDateKey(b).getTime(),
-    );
-
-    if (!keys.length) {
-      setPredictionStatus("Unknown");
-      setDaysLate(0);
-      return;
-    }
-
-    const upcoming =
-      keys.find((k) => parseDateKey(k).getTime() >= today.getTime()) || keys[0];
-    const target = parseDateKey(upcoming);
-    const diff = Math.floor(
-      (target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24),
-    );
-
-    if (diff > 0) {
-      setPredictionStatus(`Arriving in ${diff} Days`);
-      setDaysLate(0);
-    } else if (diff === 0) {
-      setPredictionStatus("Arriving today");
-      setDaysLate(0);
-    }
-  }, [predictedDates, missedPredictedStarts]);
-
-  const isDateInMissedPredictedWindow = useCallback(
-    (date: Date) => {
-      const runs = buildPeriodRuns(Object.keys(periodDates));
-      let avgPeriodLength = defaultPeriodLength;
-      if (runs.length) {
-        avgPeriodLength = Math.round(
-          runs.reduce((sum, run) => sum + run.length, 0) / runs.length,
-        );
-      }
-      const key = formatDateKey(date);
-      for (const psKey of Object.keys(missedPredictedStarts)) {
-        const psDate = parseDateKey(psKey);
-        for (let d = 0; d < avgPeriodLength; d += 1) {
-          const k = formatDateKey(
-            new Date(
-              psDate.getFullYear(),
-              psDate.getMonth(),
-              psDate.getDate() + d,
-            ),
-          );
-          if (k === key) return true;
-        }
-      }
-      return false;
-    },
-    [missedPredictedStarts, periodDates],
-  );
-
-  const getFertileWindow = useCallback(
-    (predictedStart: Date) => {
-      const meds = profile.medications || [];
-      const hasHormonal = meds.some(
-        (m) =>
-          m.toLowerCase().includes("birth") || m.toLowerCase().includes("horm"),
-      );
-      if (hasHormonal) return null;
-
-      const ovulation = new Date(predictedStart);
-      ovulation.setDate(ovulation.getDate() - 14);
-      const start = new Date(ovulation);
-      start.setDate(start.getDate() - 5);
-      const end = new Date(ovulation);
-      end.setDate(end.getDate() + 1);
-      return { ovulation, fertileStart: start, fertileEnd: end };
-    },
-    [profile.medications],
-  );
-
   const logMoodSymptoms = useCallback(
     (date: Date, moods: string[], symptoms: string[]) => {
       const key = formatDateKey(date);
@@ -705,7 +446,10 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   const setCycleLength = useCallback((length: number) => {
     setProfile((prev) => ({
       ...prev,
-      cycleLength: Math.max(20, Math.min(45, Math.round(length))),
+      cycleLength: Math.max(
+        MIN_CYCLE_LENGTH,
+        Math.min(MAX_CYCLE_LENGTH, Math.round(length)),
+      ),
     }));
   }, []);
 
@@ -715,32 +459,18 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   const getLatestPeriodStart = useCallback(() => {
-    const runs = buildPeriodRuns(Object.keys(periodDates));
-    if (!runs.length) return null;
-    return parseDateKey(runs[runs.length - 1][0]);
-  }, [periodDates]);
+    const latest = cycle.periods[cycle.periods.length - 1];
+    return latest ? parseDateKey(latest.start) : null;
+  }, [cycle]);
 
-  const getCycleStats = useCallback(() => {
-    const periodKeys = Object.keys(periodDates);
-    const runs = buildPeriodRuns(periodKeys);
-    const starts = runs.map((run) => parseDateKey(run[0]));
-    const baseCycleLength = profile.cycleLength || defaultCycleLength;
-    const diffs = getIntervalsFromStarts(starts);
-    const validDiffs = diffs.filter(isValidCycleInterval);
-    const avgCycleLength = validDiffs.length
-      ? average(validDiffs.slice(-6))
-      : baseCycleLength;
-    const cycleLength = calculateCycleLength(starts, baseCycleLength);
-
-    let avgPeriodLength = defaultPeriodLength;
-    if (runs.length) {
-      avgPeriodLength = Math.round(
-        runs.reduce((sum, run) => sum + run.length, 0) / runs.length,
-      );
-    }
-
-    return { avgCycleLength, avgPeriodLength, cycleLength };
-  }, [periodDates, profile.cycleLength]);
+  const getCycleStats = useCallback(
+    () => ({
+      avgCycleLength: cycle.cycleLength,
+      avgPeriodLength: cycle.periodLength,
+      cycleLength: cycle.cycleLength,
+    }),
+    [cycle],
+  );
 
   const getSymptomFrequencyForMonth = useCallback(
     (year: number, month: number) => {
@@ -776,13 +506,11 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       togglePeriodDate,
       replacePeriodDates,
       setPeriodDatesForMonth,
-      recalcPredictions,
       logMoodSymptoms,
       updateProfile,
       setCycleLength,
       predictedStarts,
-      missedPredictedStarts,
-      isDateInMissedPredictedWindow,
+      cycle,
       getPeriodDaysForMonth,
       getPredictedDaysForMonth,
       getLogsForDate,
@@ -790,11 +518,9 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       getCycleStats,
       getSymptomFrequencyForMonth,
       resetStore,
-      getFertileWindow,
       fetchRemoteCycles,
       logNewCycle,
       daysLate,
-      predictionStatus,
       selectedLogDate,
       setSelectedLogDate,
       getSelectedLogDate,
@@ -809,10 +535,11 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       togglePeriodDate,
       replacePeriodDates,
       setPeriodDatesForMonth,
-      recalcPredictions,
       logMoodSymptoms,
       updateProfile,
       setCycleLength,
+      predictedStarts,
+      cycle,
       getPeriodDaysForMonth,
       getPredictedDaysForMonth,
       getLogsForDate,
@@ -823,54 +550,13 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
       fetchRemoteCycles,
       logNewCycle,
       daysLate,
-      predictionStatus,
       selectedLogDate,
       setSelectedLogDate,
       getSelectedLogDate,
       logModalRequestCount,
       requestLogModal,
-      getFertileWindow,
-      predictedStarts,
-      missedPredictedStarts,
-      isDateInMissedPredictedWindow,
     ],
   );
-
-  useEffect(() => {
-    recalcPredictions();
-  }, [periodDates, recalcPredictions]);
-
-  useEffect(() => {
-    const keys = Object.keys(predictedDates).sort(
-      (a, b) => parseDateKey(a).getTime() - parseDateKey(b).getTime(),
-    );
-    if (!keys.length) {
-      setPredictionStatus("Unknown");
-      setDaysLate(0);
-      return;
-    }
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const upcoming =
-      keys.find((k) => parseDateKey(k).getTime() >= today.getTime()) || keys[0];
-    const target = parseDateKey(upcoming);
-    const diff = Math.floor(
-      (target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24),
-    );
-
-    if (diff > 0) {
-      setPredictionStatus(`Arriving in ${diff} Days`);
-      setDaysLate(0);
-    } else if (diff === 0) {
-      setPredictionStatus("Arriving today");
-      setDaysLate(0);
-    } else {
-      const late = Math.abs(diff);
-      setPredictionStatus(`${late} Days Late`);
-      setDaysLate(late);
-    }
-  }, [predictedDates]);
 
   return (
     <CycleDataContext.Provider value={value}>

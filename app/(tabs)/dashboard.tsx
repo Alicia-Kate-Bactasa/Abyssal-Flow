@@ -1,8 +1,8 @@
 import {
   formatDateKey,
-  parseDateKey,
   useCycleData,
 } from "@/hooks/use-cycle-store";
+import { getDayInfo, type PhaseKey } from "@/lib/cycle-stats";
 import { useUser } from "@/hooks/use-user-store";
 import * as Haptics from "expo-haptics";
 import { LinearGradient } from "expo-linear-gradient";
@@ -38,8 +38,6 @@ const DIAL_CENTER_Y = height * 0.28 + WRAPPER_SIZE / 2;
 const DECAY_DECELERATION = 0.9965;
 const WEEKDAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
-type PhaseKey = "menstrual" | "follicular" | "ovulation" | "luteal";
-
 type PhaseConfig = {
   key: PhaseKey;
   gradientColors: [string, string];
@@ -50,18 +48,6 @@ type PhaseConfig = {
   moonColor: string;
   waveColors: [string, string];
   wavePoints: [number, number, number, number, number, number, number];
-};
-
-const DAY_MS = 1000 * 60 * 60 * 24;
-
-const getDaysBetween = (start: Date, end: Date) => {
-  const startUtc = Date.UTC(
-    start.getFullYear(),
-    start.getMonth(),
-    start.getDate(),
-  );
-  const endUtc = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
-  return Math.floor((endUtc - startUtc) / DAY_MS);
 };
 
 const WAVE_X = {
@@ -537,6 +523,7 @@ const CircularCalendarDial = ({
       // Strict authoritative source: only treat a day as menstrual
       // if it is explicitly marked in the calendar's `periodDates` map.
       const isPeriodDay = Boolean(periodDates?.[key]);
+      const isPredictedDay = !isPeriodDay && Boolean(predictedDates?.[key]);
       const isActiveDay = day === activeDay;
 
       days.push(
@@ -559,6 +546,8 @@ const CircularCalendarDial = ({
           <View
             style={[
               styles.dayNumberCircle,
+              isPeriodDay && styles.dayNumberCirclePeriod,
+              isPredictedDay && styles.dayNumberCirclePredicted,
               isActiveDay && styles.dayNumberCircleActive,
             ]}
           >
@@ -604,48 +593,15 @@ const CircularCalendarDial = ({
 export default function Dashboard() {
   const cycleData = useCycleData() as any;
   const {
-    getCycleStats,
     getLatestPeriodStart,
     requestLogModal,
     setSelectedLogDate,
     periodDates,
     predictedDates,
-    predictedStarts,
+    cycle,
+    daysLate,
   } = cycleData;
 
-  // daysLate: how many days past the next predicted start we are today.
-  // Derived locally from predictedStarts so it is always in sync with the
-  // same data the Calendar uses — no separate store field needed.
-  const todayKey = formatDateKey(new Date());
-  const nextStartKey = predictedStarts?.find((k: string) => k <= todayKey);
-  // nextStartKey is the most-recent predicted start that has already passed.
-  const daysLate = (() => {
-    if (!predictedStarts?.length) return 0;
-    // Find the first predicted start that is ≤ today and has no logged day near it.
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    for (const k of [...(predictedStarts as string[])].sort().reverse()) {
-      const d = parseDateKey(k);
-      if (d.getTime() > today.getTime()) continue;
-      // If any periodDates day falls within 0..avgPeriodLength days of this start,
-      // the period was logged — not late.
-      const cycleStats = getCycleStats();
-      const windowSize = cycleStats.avgPeriodLength ?? 5;
-      let found = false;
-      for (let i = 0; i < windowSize; i++) {
-        const check = new Date(d.getFullYear(), d.getMonth(), d.getDate() + i);
-        if (periodDates?.[formatDateKey(check)]) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        return getDaysBetween(d, today);
-      }
-      break;
-    }
-    return 0;
-  })();
   const { user } = useUser();
   const [resetToTodayFn, setResetToTodayFn] = useState<(() => void) | null>(
     null,
@@ -660,7 +616,6 @@ export default function Dashboard() {
     }, [footerDate, setSelectedLogDate]),
   );
 
-  const cycleStats = getCycleStats();
   const latestPeriodStart = getLatestPeriodStart();
   const prevLatestStartRef = useRef<string | null>(null);
 
@@ -674,7 +629,6 @@ export default function Dashboard() {
     }
   }, [latestPeriodStart, resetToTodayFn]);
 
-  const cycleLength = cycleStats.cycleLength;
   const rawGreetingName =
     (cycleData.profile?.nickname && cycleData.profile.nickname.trim()) ||
     (user.nickname && user.nickname.trim()) ||
@@ -687,112 +641,15 @@ export default function Dashboard() {
       ? rawGreetingName
       : "there";
 
-  // =========================================================
-  // PHASE + CYCLE-DAY — single source of truth: periodDates & predictedDates
-  //
-  // Rule: if a date is not highlighted red in the Calendar it is NEVER
-  // "Menstrual" on the Dashboard.  No independent math can override the store.
-  // =========================================================
   const targetKey = formatDateKey(footerDate);
-
-  // ── Step 1: Is today (or the dialled-to date) actually a period day? ──────
-  // These are the *exact* same maps MonthItem in calendar.tsx checks.
   const isLoggedPeriodDay = Boolean(periodDates?.[targetKey]);
-  const isPredictedPeriodDay =
-    Boolean(predictedDates?.[targetKey]) && !isLoggedPeriodDay;
-
-  // ── Step 2: Locate the most-recent run start at-or-before footerDate ──────
-  // Walk backward through the *run* that contains the last logged day ≤ target.
-  // This gives us the true cycle anchor (day 1) without adding any days.
-  const loggedKeys = Object.keys(periodDates || {}).sort();
-  const pastLogged = loggedKeys.filter((k) => k <= targetKey);
-  let anchorDate: Date | null = null;
-
-  if (pastLogged.length > 0) {
-    // Start from the most-recent logged day ≤ target and walk back to the
-    // start of that contiguous run (gap-tolerant: treat gaps ≤ 2 d as same run).
-    let d = parseDateKey(pastLogged[pastLogged.length - 1]);
-    while (true) {
-      const prev = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1);
-      const prev2 = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 2);
-      if (periodDates?.[formatDateKey(prev)]) {
-        d = prev;
-      } else if (periodDates?.[formatDateKey(prev2)]) {
-        // gap of 1 missing day — still the same run
-        d = prev2;
-      } else {
-        break;
-      }
-    }
-    anchorDate = d;
-  }
-
-  // ── Step 3: Prefer a predicted start if it falls between anchor and target ─
-  // This keeps "DAY X of cycle" counting correctly when scrolling into the
-  // future past a predicted period start.
-  if (predictedStarts && predictedStarts.length > 0) {
-    const pastPredicted = [...predictedStarts]
-      .sort()
-      .filter((k) => k <= targetKey);
-    if (pastPredicted.length > 0) {
-      const latestPredicted = parseDateKey(
-        pastPredicted[pastPredicted.length - 1],
-      );
-      if (!anchorDate || latestPredicted.getTime() > anchorDate.getTime()) {
-        anchorDate = latestPredicted;
-      }
-    }
-  }
-
-  // ── Step 4: Cycle day (1-based, relative to the anchor) ───────────────────
-  // If there is no anchor at all we cannot know the cycle day — show 1.
-  let cycleDay = 1;
-  if (anchorDate) {
-    const raw = getDaysBetween(anchorDate, footerDate);
-    // raw is always ≥ 0 here because anchorDate ≤ footerDate by construction
-    cycleDay = Math.max(1, raw + 1);
-  }
-
-  // ── Step 5: Phase — calendar-locked, no independent menstrual math ─────────
-  //
-  // MENSTRUAL:   ONLY if the date is in periodDates (logged) OR predictedDates
-  //              (i.e. the Calendar would colour it red).  Never from cycleDay math.
-  //
-  // FOLLICULAR / OVULATION / LUTEAL: estimated from cycleDay, but these
-  //              estimators can NEVER produce "menstrual" — that gate is closed.
-  let phaseKey: PhaseKey;
-
-  if (isLoggedPeriodDay || isPredictedPeriodDay) {
-    // Calendar shows it red → Dashboard says Menstrual.
-    phaseKey = "menstrual";
-  } else if (!anchorDate) {
-    // No period data at all — default to luteal (neutral, no assumption).
-    phaseKey = "luteal";
-  } else {
-    // Non-period day: estimate follicular / ovulation / luteal from cycleDay.
-    // The menstrual branch is intentionally absent here — cycleDay alone cannot
-    // promote a day to "menstrual" if the Calendar doesn't show it red.
-    const follicularEnd = Math.max(6, Math.round(cycleLength * 0.46));
-    const ovulationEnd = Math.max(
-      follicularEnd + 1,
-      Math.round(cycleLength * 0.61),
-    );
-
-    if (cycleDay <= follicularEnd) phaseKey = "follicular";
-    else if (cycleDay <= ovulationEnd) phaseKey = "ovulation";
-    else phaseKey = "luteal";
-  }
+  const dayInfo = getDayInfo(targetKey, periodDates, cycle);
+  const phaseKey: PhaseKey = dayInfo.phase ?? "luteal";
+  const cycleDay = dayInfo.cycleDay;
+  const daysUntilPeriod = dayInfo.daysUntilPeriod;
+  const isLate = daysLate > 0 && targetKey === cycle.today;
 
   const phase = PHASES[phaseKey];
-
-  // "Your period is in X days" — use the next predicted start if available,
-  // otherwise fall back to a cycleLength estimate.
-  const nextPredictedKey = predictedStarts?.find((k: string) => k > targetKey);
-  const daysUntilPeriod = nextPredictedKey
-    ? Math.max(1, getDaysBetween(footerDate, parseDateKey(nextPredictedKey)))
-    : Math.max(1, cycleLength - cycleDay + 1);
-
-  // =========================================================
 
   const [previousPhaseKey, setPreviousPhaseKey] = useState<PhaseKey>(phaseKey);
   const fadeAnim = useRef(new Animated.Value(1)).current;
@@ -840,10 +697,20 @@ export default function Dashboard() {
   }, [waveMorphAnim]);
 
   const previousPhase = PHASES[previousPhaseKey];
-  const subGreetingText =
-    phase.key === "menstrual"
+  let subGreetingText: string;
+  if (dayInfo.phase === null) {
+    subGreetingText = "log a period to see your forecast";
+  } else if (phaseKey === "menstrual") {
+    subGreetingText = isLoggedPeriodDay
       ? phase.subGreeting
-      : phase.subGreeting.replace("[X]", String(daysUntilPeriod));
+      : "your period is expected";
+  } else if (daysUntilPeriod === 0) {
+    subGreetingText = "your period is due today";
+  } else {
+    subGreetingText = `your period is in ${daysUntilPeriod} ${
+      daysUntilPeriod === 1 ? "day" : "days"
+    }`;
+  }
 
   return (
     <View style={styles.screen}>
@@ -884,7 +751,7 @@ export default function Dashboard() {
       <View style={styles.contentOverlay} pointerEvents="box-none">
         <View style={styles.header} pointerEvents="box-none">
           <Text style={styles.greeting}>Hello, {greetingName}!</Text>
-          {daysLate > 0 && !isLoggedPeriodDay ? (
+          {isLate ? (
             <Text style={styles.delayed}>
               {daysLate === 1
                 ? "1 day period delayed"
@@ -894,8 +761,12 @@ export default function Dashboard() {
             <Text style={styles.subGreeting}>{subGreetingText}</Text>
           )}
           <View style={styles.divider} />
-          <Text style={styles.phaseTitle}>{phase.title}</Text>
-          <Text style={styles.phaseDescription}>{phase.description}</Text>
+          {dayInfo.phase ? (
+            <>
+              <Text style={styles.phaseTitle}>{phase.title}</Text>
+              <Text style={styles.phaseDescription}>{phase.description}</Text>
+            </>
+          ) : null}
         </View>
 
         <View style={styles.bottomInfo} pointerEvents="box-none">
@@ -909,7 +780,7 @@ export default function Dashboard() {
                 <Text style={styles.smallTodayText}>Today</Text>
               </TouchableOpacity>
             ) : null}
-            <Text style={styles.bigDayText}>DAY {cycleDay}</Text>
+            <Text style={styles.bigDayText}>DAY {cycleDay ?? "–"}</Text>
             <Text style={styles.ofCycle}>of cycle</Text>
           </View>
           <Text style={styles.monthFooter}>
@@ -917,7 +788,7 @@ export default function Dashboard() {
               .toLocaleString("default", { month: "long" })
               .toUpperCase()}
           </Text>
-          {phaseKey === "menstrual" || daysLate > 0 ? (
+          {phaseKey === "menstrual" || isLate || dayInfo.phase === null ? (
             <TouchableOpacity
               activeOpacity={0.85}
               onPress={() => {
@@ -1099,9 +970,10 @@ const styles = StyleSheet.create({
     backgroundColor: "transparent",
   },
   dayNumberCirclePeriod: {
-    backgroundColor: "transparent",
-    borderWidth: 0.6,
-    borderColor: "rgba(255,255,255,0.10)",
+    backgroundColor: "#D93025",
+  },
+  dayNumberCirclePredicted: {
+    backgroundColor: "rgba(217, 48, 37, 0.35)",
   },
   dayNumberCircleActive: {
     backgroundColor: "transparent",
