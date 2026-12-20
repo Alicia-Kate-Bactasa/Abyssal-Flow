@@ -1,9 +1,9 @@
 import {
-  buildPeriodRuns,
   formatDateKey,
   parseDateKey,
   useCycleData,
 } from "@/hooks/use-cycle-store";
+import { daysBetween, groupPeriods } from "@/lib/cycle-stats";
 import * as Haptics from "expo-haptics";
 import { LinearGradient } from "expo-linear-gradient";
 import React, {
@@ -300,26 +300,29 @@ export default function CalendarScreen() {
   const cycleStats = getCycleStats();
 
   const cyclePatternRows = useMemo(() => {
-    const runs = buildPeriodRuns(periodKeys);
-    const starts = runs.map((run) => parseDateKey(run[0]));
-    if (starts.length < 2) return [];
-    return starts.slice(1).map((date, index) => {
-      const prev = starts[index];
-      const length = Math.round(
-        (date.getTime() - prev.getTime()) / (1000 * 60 * 60 * 24),
-      );
-      return {
-        label: `${formatMonthLabel(date.getFullYear(), date.getMonth())} Cycle`,
-        length: length,
-      };
-    });
+    const periods = groupPeriods(periodKeys);
+    // One row per completed cycle, newest first.
+    return periods
+      .slice(1)
+      .map((next, index) => {
+        const start = parseDateKey(periods[index].start);
+        return {
+          label: `${formatMonthLabel(start.getFullYear(), start.getMonth())} Cycle`,
+          length: daysBetween(periods[index].start, next.start),
+        };
+      })
+      .reverse();
   }, [periodKeys]);
 
   const toggleDraftDate = useCallback(
     (targetYear: number, targetMonth: number, day: number) => {
       Haptics.selectionAsync();
-      isDirtyRef.current = true;
       const key = formatDateKey(new Date(targetYear, targetMonth, day));
+      if (key > formatDateKey(new Date())) {
+        Alert.alert("Not yet", "You can only log days up to today.");
+        return;
+      }
+      isDirtyRef.current = true;
       setDraftDates((prev) => {
         const next = { ...prev };
         if (next[key]) {

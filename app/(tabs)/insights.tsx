@@ -3,6 +3,7 @@ import {
     parseDateKey,
     useCycleData,
 } from "@/hooks/use-cycle-store";
+import { getDayInfo, getFertileWindow } from "@/lib/cycle-stats";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { useFocusEffect } from "expo-router";
@@ -27,41 +28,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 const { width, height } = Dimensions.get("window");
 const WEEKDAYS = ["S", "M", "T", "W", "T", "F", "S"];
-
-const HEALTH_IDS = {
-  pcos: "1",
-  endometriosis: "2",
-  fibroids: "3",
-  thyroid: "4",
-  none: "5",
-};
-const MEDS_IDS = {
-  birth_control: "1",
-  hormonal: "2",
-  painkillers: "3",
-  none: "4",
-};
-const SYMPTOM_IDS = {
-  cramps: "1",
-  bloating: "2",
-  breast: "3",
-  backpain: "4",
-  acne: "5",
-  headaches: "6",
-};
-const MOOD_IDS = {
-  anxiety: "1",
-  irritability: "2",
-  lowmood: "3",
-  fatigue: "4",
-  nochange: "5",
-};
-const FOOD_IDS = {
-  sweet: "1",
-  salty: "2",
-  savory: "3",
-  spicy: "4",
-};
 
 const buildWeeks = (year: number, month: number) => {
   const firstDay = new Date(year, month, 1).getDay();
@@ -100,41 +66,6 @@ const formatMonthLabel = (year: number, month: number) =>
     year: "numeric",
   });
 
-const DAY_MS = 1000 * 60 * 60 * 24;
-
-const getCycleDayFromDates = (
-  anchor: Date,
-  date: Date,
-  cycleLength: number,
-) => {
-  const anchorUtc = Date.UTC(
-    anchor.getFullYear(),
-    anchor.getMonth(),
-    anchor.getDate(),
-  );
-  const dateUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
-  return (
-    (Math.max(0, Math.floor((dateUtc - anchorUtc) / DAY_MS)) % cycleLength) + 1
-  );
-};
-
-const getPhaseKey = (cycleDay: number, cycleLength: number) => {
-  const menstrualEnd = Math.max(4, Math.round(cycleLength * 0.18));
-  const follicularEnd = Math.max(
-    menstrualEnd + 1,
-    Math.round(cycleLength * 0.46),
-  );
-  const ovulationEnd = Math.max(
-    follicularEnd + 1,
-    Math.round(cycleLength * 0.61),
-  );
-
-  if (cycleDay <= menstrualEnd) return "menstrual";
-  if (cycleDay <= follicularEnd) return "follicular";
-  if (cycleDay <= ovulationEnd) return "ovulation";
-  return "luteal";
-};
-
 const getContextMessage = (
   moods: string[],
   symptoms: string[],
@@ -163,22 +94,22 @@ const getContextMessage = (
     return "Your heavier flow notes will help shape clearer tide predictions.";
   if (profile.medicalCheckups === "never")
     return "Keep logging your cycle so the forecast can stay accurate between checkups.";
-  if (profile.healthHistory.includes(HEALTH_IDS.pcos))
+  if (profile.healthHistory.includes("pcos"))
     return "Your PCOS history can help the forecast stay tuned to longer cycle shifts.";
-  if (profile.healthHistory.includes(HEALTH_IDS.endometriosis))
+  if (profile.healthHistory.includes("endometriosis"))
     return "Your endometriosis history helps keep the tide guidance grounded in real patterns.";
-  if (profile.medications.includes(MEDS_IDS.birth_control))
+  if (profile.medications.includes("birth_control"))
     return "Your medication profile can help explain cycle changes and soften the forecast gaps.";
-  if (profile.comfortFood.includes(FOOD_IDS.sweet))
+  if (profile.comfortFood.includes("sweet"))
     return "Sweet cravings are another signal your cycle pattern can learn from.";
   if (
-    profile.symptoms.includes(SYMPTOM_IDS.cramps) ||
-    profile.symptoms.includes(SYMPTOM_IDS.bloating)
+    profile.symptoms.includes("cramps") ||
+    profile.symptoms.includes("bloating")
   )
     return "Your saved symptom profile can help tune future tide guidance.";
   if (
-    profile.moods.includes(MOOD_IDS.anxiety) ||
-    profile.moods.includes(MOOD_IDS.lowmood)
+    profile.moods.includes("anxiety") ||
+    profile.moods.includes("lowmood")
   )
     return "Your mood profile is tracked to help surface calmer guidance.";
   return "Chart your path across the cosmic ocean of cycle insights.";
@@ -264,7 +195,7 @@ export default function InsightsScreen() {
     periodDates,
     predictedDates,
     getCycleStats,
-    getLatestPeriodStart,
+    cycle,
     getLogsForDate,
     getSymptomFrequencyForMonth,
     profile,
@@ -292,38 +223,39 @@ export default function InsightsScreen() {
     selectedDate.getMonth(),
   ).slice(0, 3);
 
-  const latestPeriodStart = getLatestPeriodStart();
+  const formatShort = (key: string) =>
+    parseDateKey(key).toLocaleDateString("default", {
+      month: "short",
+      day: "numeric",
+    });
 
-  const nextPredictedDate = useMemo(() => {
-    const keys = Object.keys(predictedDates)
-      .sort((a, b) => parseDateKey(a).getTime() - parseDateKey(b).getTime())
-      .filter((key) => parseDateKey(key).getTime() >= new Date().getTime());
-    return keys.length ? parseDateKey(keys[0]) : null;
-  }, [predictedDates]);
+  const phaseLabels = {
+    menstrual: "Abyssal Flow (Menstruation)",
+    follicular: "Rising Tide (Follicular)",
+    ovulation: "Crest (Ovulation)",
+    luteal: "Ebbing Tide (Luteal)",
+  };
+  const todayInfo = getDayInfo(cycle.today, periodDates, cycle);
+  const currentPhase = todayInfo.phase
+    ? phaseLabels[todayInfo.phase]
+    : "Unknown Depth";
 
-  const currentPhase = useMemo(() => {
-    if (!latestPeriodStart) return "Unknown Depth";
+  const nextStart = cycle.predictedStarts[0];
+  let phasePredictionText = "The cosmic path is unknown.";
+  if (cycle.daysLate > 0) {
+    phasePredictionText = `Period is ${cycle.daysLate} ${
+      cycle.daysLate === 1 ? "day" : "days"
+    } late.`;
+  } else if (nextStart) {
+    const spread = cycle.variation ? ` (±${cycle.variation} days)` : "";
+    phasePredictionText = `Currents shift around ${formatShort(nextStart)}${spread}.`;
+  }
 
-    const cycleLength = cycleStats.cycleLength;
-    const cycleDay = getCycleDayFromDates(
-      latestPeriodStart,
-      new Date(),
-      cycleLength,
-    );
-    const phaseKey = getPhaseKey(cycleDay, cycleLength);
-
-    if (phaseKey === "menstrual") return "Abyssal Flow (Menstruation)";
-    if (phaseKey === "follicular") return "Rising Tide (Follicular)";
-    if (phaseKey === "ovulation") return "Crest (Ovulation)";
-    return "Ebbing Tide (Luteal)";
-  }, [cycleStats.cycleLength, latestPeriodStart]);
-
-  const phasePredictionText = nextPredictedDate
-    ? `Currents shift around ${nextPredictedDate.toLocaleDateString("default", {
-        month: "short",
-        day: "numeric",
-      })}.`
-    : "The cosmic path is unknown.";
+  // Hormonal birth control suppresses ovulation, so no estimate is shown.
+  const usesHormones = profile.medications.some(
+    (m) => m === "birth_control" || m === "hormonal",
+  );
+  const fertile = usesHormones ? null : getFertileWindow(cycle);
 
   const handlePrevMonth = () => {
     setCurrentViewDate(
@@ -469,6 +401,14 @@ export default function InsightsScreen() {
               {cycleStats.avgPeriodLength} days
             </Text>
           </View>
+          {fertile ? (
+            <View style={styles.summaryRow}>
+              <Text style={styles.summaryLabel}>Fertile Window (estimate)</Text>
+              <Text style={styles.summaryValue}>
+                {formatShort(fertile.start)} – {formatShort(fertile.end)}
+              </Text>
+            </View>
+          ) : null}
           <View style={styles.summaryRow}>
             <Text style={styles.summaryLabel}>Forecast</Text>
             <Text style={styles.summaryValue}>{phasePredictionText}</Text>

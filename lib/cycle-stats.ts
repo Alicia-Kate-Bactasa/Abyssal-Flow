@@ -1,113 +1,221 @@
+// Single source of truth for all cycle math. Dates are "YYYY-MM-DD" keys and
+// arithmetic is done on whole calendar days, so DST and time zones cannot
+// shift results.
+
 const DAY_MS = 1000 * 60 * 60 * 24;
 
+/** Logged days up to this far apart belong to the same period (one missed day). */
 const MAX_WITHIN_PERIOD_GAP = 2;
+/** Start-to-start gaps outside this range are treated as missed logging. */
+export const MIN_CYCLE_LENGTH = 21;
+export const MAX_CYCLE_LENGTH = 45;
+export const DEFAULT_CYCLE_LENGTH = 28;
+export const DEFAULT_PERIOD_LENGTH = 5;
+/** Ovulation is estimated this many days before the next period. */
+const LUTEAL_DAYS = 14;
+const HISTORY_SIZE = 6;
+const FORECAST_CYCLES = 18;
 
 const pad2 = (v: number) => String(v).padStart(2, "0");
+
 export const formatDateKey = (date: Date) =>
   `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 
-const parseDateKey = (key: string) => {
-  const [y, m, d] = key.split("-").map((p) => Number(p));
-  return new Date(y, m - 1, d);
+const toDayNumber = (key: string) => {
+  const [y, m, d] = key.split("-").map(Number);
+  return Date.UTC(y, m - 1, d) / DAY_MS;
 };
 
-const sortDateKeys = (keys: string[]) =>
-  [...keys].sort(
-    (a, b) => parseDateKey(a).getTime() - parseDateKey(b).getTime(),
+const fromDayNumber = (day: number) =>
+  new Date(day * DAY_MS).toISOString().slice(0, 10);
+
+export const addDays = (key: string, days: number) =>
+  fromDayNumber(toDayNumber(key) + days);
+
+export const daysBetween = (from: string, to: string) =>
+  toDayNumber(to) - toDayNumber(from);
+
+export type Period = { start: string; end: string; length: number };
+
+export const groupPeriods = (keys: string[]): Period[] => {
+  const periods: Period[] = [];
+  for (const key of [...keys].sort()) {
+    const last = periods[periods.length - 1];
+    if (last && daysBetween(last.end, key) <= MAX_WITHIN_PERIOD_GAP) {
+      last.end = key;
+      last.length = daysBetween(last.start, key) + 1;
+    } else {
+      periods.push({ start: key, end: key, length: 1 });
+    }
+  }
+  return periods;
+};
+
+const mean = (values: number[]) =>
+  values.reduce((sum, v) => sum + v, 0) / values.length;
+
+const clampCycle = (length: number) =>
+  Math.max(MIN_CYCLE_LENGTH, Math.min(MAX_CYCLE_LENGTH, Math.round(length)));
+
+export type CycleOptions = {
+  today: string;
+  /** Self-reported length, used until two periods have been logged. */
+  baseCycleLength?: number;
+  selfReportedIrregular?: boolean;
+};
+
+export type CycleSummary = {
+  today: string;
+  periods: Period[];
+  cycleLength: number;
+  periodLength: number;
+  /** Typical spread of cycle lengths, in days either side. */
+  variation: number;
+  /** Upcoming expected period start dates (today or later). */
+  predictedStarts: string[];
+  predictedDates: Record<string, true>;
+  daysLate: number;
+};
+
+export function computeCycle(
+  periodDates: Record<string, true>,
+  {
+    today,
+    baseCycleLength = DEFAULT_CYCLE_LENGTH,
+    selfReportedIrregular = false,
+  }: CycleOptions,
+): CycleSummary {
+  // Future days are not history.
+  const periods = groupPeriods(
+    Object.keys(periodDates).filter((key) => key <= today),
+  );
+  const latest = periods[periods.length - 1];
+  const isOngoing = !!latest && daysBetween(latest.end, today) <= 1;
+
+  const intervals = periods
+    .slice(1)
+    .map((p, i) => daysBetween(periods[i].start, p.start))
+    .filter((d) => d >= MIN_CYCLE_LENGTH && d <= MAX_CYCLE_LENGTH)
+    .slice(-HISTORY_SIZE);
+  const cycleLength = clampCycle(
+    intervals.length ? mean(intervals) : baseCycleLength,
   );
 
-export const buildPeriodRuns = (keys: string[]) => {
-  const sorted = sortDateKeys(keys);
-  const runs: string[][] = [];
-  let current: string[] = [];
-  for (const key of sorted) {
-    if (!current.length) {
-      current.push(key);
-      continue;
+  // A period still in progress would drag the average down.
+  const finished = (isOngoing ? periods.slice(0, -1) : periods).slice(
+    -HISTORY_SIZE,
+  );
+  const periodLength = finished.length
+    ? Math.round(mean(finished.map((p) => p.length)))
+    : Math.max(DEFAULT_PERIOD_LENGTH, latest?.length ?? 0);
+
+  let variation = 0;
+  if (intervals.length > 1) {
+    const average = mean(intervals);
+    variation = Math.round(
+      Math.sqrt(mean(intervals.map((d) => (d - average) ** 2))),
+    );
+  }
+  if (selfReportedIrregular) variation = Math.max(variation, 3);
+
+  const predictedStarts: string[] = [];
+  const predictedDates: Record<string, true> = {};
+  let daysLate = 0;
+
+  if (latest) {
+    daysLate = Math.max(0, daysBetween(latest.start, today) - cycleLength);
+
+    // Remaining days of the period in progress.
+    if (isOngoing) {
+      for (let i = 0; i < periodLength; i += 1) {
+        const day = addDays(latest.start, i);
+        if (day > latest.end && day >= today) predictedDates[day] = true;
+      }
     }
-    const prev = parseDateKey(current[current.length - 1]);
-    const next = parseDateKey(key);
-    const diff = Math.round((next.getTime() - prev.getTime()) / DAY_MS);
-    if (diff <= MAX_WITHIN_PERIOD_GAP) current.push(key);
-    else {
-      runs.push(current);
-      current = [key];
+
+    for (let k = 1; predictedStarts.length < FORECAST_CYCLES; k += 1) {
+      const start = addDays(latest.start, k * cycleLength);
+      if (start < today) continue;
+      predictedStarts.push(start);
+      for (let i = 0; i < periodLength; i += 1) {
+        predictedDates[addDays(start, i)] = true;
+      }
     }
   }
-  if (current.length) runs.push(current);
-  return runs;
+
+  return {
+    today,
+    periods,
+    cycleLength,
+    periodLength,
+    variation,
+    predictedStarts,
+    predictedDates,
+    daysLate,
+  };
+}
+
+export type PhaseKey = "menstrual" | "follicular" | "ovulation" | "luteal";
+
+export type DayInfo = {
+  /** 1-based; null when nothing has been logged on or before this date. */
+  cycleDay: number | null;
+  phase: PhaseKey | null;
+  daysUntilPeriod: number | null;
 };
 
-const isValidCycleInterval = (days: number) => days >= 21 && days <= 45;
-
-const average = (values: number[]) =>
-  Math.round(values.reduce((s, v) => s + v, 0) / values.length || 0);
-
-const weightedMean = (values: number[]) => {
-  if (!values.length) return 0;
-  let weightSum = 0;
-  let total = 0;
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i];
-    const w = Math.pow(0.6, values.length - 1 - i);
-    total += v * w;
-    weightSum += w;
-  }
-  return Math.round(total / weightSum || 0);
-};
-
-const getIntervalsFromStarts = (starts: Date[]) =>
-  starts
-    .slice(1)
-    .map((date, idx) =>
-      Math.round((date.getTime() - starts[idx].getTime()) / DAY_MS),
-    )
-    .filter((d) => d > 0);
-
-const calculateCycleLength = (starts: Date[], baseLength: number) => {
-  if (starts.length < 2) return baseLength;
-  const intervals = getIntervalsFromStarts(starts).filter(isValidCycleInterval);
-  if (!intervals.length) return baseLength;
-  const recent = intervals.slice(-6);
-  const estimate = weightedMean(recent);
-  return Math.max(21, Math.min(45, estimate || baseLength));
-};
-
-export function computeCycleStats(
+export function getDayInfo(
+  date: string,
   periodDates: Record<string, true>,
-  baseCycleLength = 28,
-) {
-  const keys = Object.keys(periodDates || {});
-  if (!keys.length) {
+  summary: CycleSummary,
+): DayInfo {
+  const { today, periods, predictedStarts, predictedDates, cycleLength } =
+    summary;
+  const starts = periods.map((p) => p.start);
+  // Predicted starts only anchor days that have not happened yet.
+  const anchors = date > today ? [...starts, ...predictedStarts] : starts;
+  const anchor = anchors.filter((s) => s <= date).pop();
+  const next = [...starts, ...predictedStarts].find((s) => s > date);
+  const daysUntilPeriod = next ? daysBetween(date, next) : null;
+
+  const isPeriod = !!periodDates[date] || !!predictedDates[date];
+  if (!anchor) {
     return {
-      avgCycleLength: baseCycleLength,
-      avgPeriodLength: 5,
-      cycleLength: baseCycleLength,
+      cycleDay: null,
+      phase: isPeriod ? "menstrual" : null,
+      daysUntilPeriod,
     };
   }
 
-  const runs = buildPeriodRuns(keys);
-  const starts = runs.map((r) => parseDateKey(r[0]));
-  const diffs = getIntervalsFromStarts(starts).filter(isValidCycleInterval);
-  const avgCycleLength = diffs.length
-    ? average(diffs.slice(-6))
-    : baseCycleLength;
-  const cycleLength = calculateCycleLength(starts, baseCycleLength);
+  const cycleDay = daysBetween(anchor, date) + 1;
+  // For a completed cycle use its real length.
+  const nextStart = starts.find((s) => s > anchor);
+  const length = nextStart ? daysBetween(anchor, nextStart) : cycleLength;
+  const ovulationDay = length - LUTEAL_DAYS + 1;
 
-  let avgPeriodLength = 5;
-  if (runs.length) {
-    const runLengths = runs.map((run) => {
-      const first = parseDateKey(run[0]);
-      const last = parseDateKey(run[run.length - 1]);
-      return Math.round((last.getTime() - first.getTime()) / DAY_MS) + 1;
-    });
-    avgPeriodLength = Math.max(
-      1,
-      Math.round(runLengths.reduce((s, v) => s + v, 0) / runLengths.length),
-    );
-  }
+  let phase: PhaseKey;
+  if (isPeriod) phase = "menstrual";
+  else if (cycleDay < ovulationDay - 1) phase = "follicular";
+  else if (cycleDay <= ovulationDay + 1) phase = "ovulation";
+  else phase = "luteal";
 
-  return { avgCycleLength, avgPeriodLength, cycleLength };
+  return { cycleDay, phase, daysUntilPeriod };
 }
 
-export default computeCycleStats;
+/** The current or next estimated fertile window (not for contraception). */
+export function getFertileWindow({
+  today,
+  periods,
+  predictedStarts,
+}: CycleSummary) {
+  const latest = periods[periods.length - 1];
+  if (!latest) return null;
+  for (const nextPeriod of predictedStarts) {
+    const ovulation = addDays(nextPeriod, -LUTEAL_DAYS);
+    const end = addDays(ovulation, 1);
+    if (end >= today) {
+      return { start: addDays(ovulation, -5), ovulation, end };
+    }
+  }
+  return null;
+}

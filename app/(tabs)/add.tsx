@@ -25,7 +25,7 @@ function parseIsoDate(raw: string): Date | null {
 
 export default function AddCycleScreen() {
   const router = useRouter();
-  const { logNewCycle, periodDates } = useCycleData();
+  const { logNewCycle } = useCycleData();
 
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
@@ -70,35 +70,28 @@ export default function AddCycleScreen() {
       endDate = parsed;
     }
 
-    // ── Warn if existing data will be replaced ─────────────────────────────
-    // logNewCycle deletes all previous rows before inserting the new one,
-    // so we give the user a heads-up when there is already data in the store.
-    const hasExisting = Object.keys(periodDates).length > 0;
+    const today = new Date();
+    if (endDate.getTime() > today.getTime()) {
+      Alert.alert("Invalid date", "You can only log days up to today.");
+      return;
+    }
+    const MAX_DAYS = 15;
+    const length =
+      Math.round((endDate.getTime() - startDate.getTime()) / 86400000) + 1;
+    if (length > MAX_DAYS) {
+      Alert.alert("Invalid range", `A period can be at most ${MAX_DAYS} days.`);
+      return;
+    }
 
-    const doSave = async () => {
-      setSaving(true);
-      try {
-        // Pass Date objects so logNewCycle's local-time toIso helper is used.
-        await logNewCycle(startDate, endDate);
-        router.back();
-      } catch {
-        Alert.alert("Save failed", "Could not save cycle. Please try again.");
-      } finally {
-        setSaving(false);
-      }
-    };
-
-    if (hasExisting) {
-      Alert.alert(
-        "Replace existing cycle?",
-        "Saving will remove your previously logged dates and replace them with this new range.",
-        [
-          { text: "Cancel", style: "cancel" },
-          { text: "Replace", style: "destructive", onPress: doSave },
-        ],
-      );
-    } else {
-      await doSave();
+    setSaving(true);
+    try {
+      // Adds these days to the history; nothing already logged is removed.
+      await logNewCycle(startDate, endDate);
+      router.back();
+    } catch {
+      Alert.alert("Save failed", "Could not save cycle. Please try again.");
+    } finally {
+      setSaving(false);
     }
   };
 
