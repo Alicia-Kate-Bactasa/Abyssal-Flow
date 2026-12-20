@@ -53,8 +53,8 @@ export default function VerifyOtpScreen() {
   };
 
   const handleVerify = async () => {
-    if (otp.length !== 8)
-      return Alert.alert("Wait!", "Please enter the 6-digit code.");
+    if (otp.length < 6)
+      return Alert.alert("Wait!", "Please enter the code from your email.");
 
     setLoading(true);
     const { error } = await supabaseClient.auth.verifyOtp({
@@ -86,7 +86,7 @@ export default function VerifyOtpScreen() {
         <View style={styles.content}>
           <Text style={styles.heading}>Check your inbox</Text>
           <Text style={styles.subtext}>
-            We sent an 8-digit code to{"\n"}
+            We sent a code to{"\n"}
             <Text style={{ color: OceanColors.cyan }}>
               {email || "your email"}
             </Text>
@@ -106,7 +106,7 @@ export default function VerifyOtpScreen() {
               value={otp}
               onChangeText={setOtp}
               keyboardType="number-pad"
-              maxLength={6}
+              maxLength={8}
               editable={!loading}
             />
           </View>
@@ -123,7 +123,7 @@ export default function VerifyOtpScreen() {
           </TouchableOpacity>
 
           <View style={styles.resendContainer}>
-            <Text style={styles.resendText}>Didn't get the code? </Text>
+            <Text style={styles.resendText}>Didn&apos;t get the code? </Text>
             <TouchableOpacity activeOpacity={1} onPress={handleResend}>
               <Text style={styles.resendLink}>Resend.</Text>
             </TouchableOpacity>

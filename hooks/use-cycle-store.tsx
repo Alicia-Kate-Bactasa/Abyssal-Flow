@@ -9,7 +9,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { loadCycleSnapshot, saveCycleSnapshot } from "../lib/cycle-sync";
+import { loadCycleSnapshot, saveDayLog } from "../lib/cycle-sync";
 
 export type LogEntry = {
   moods: string[];
@@ -64,7 +64,7 @@ type CycleDataContextValue = {
   missedPredictedStarts: Record<string, true>;
   isDateInMissedPredictedWindow: (date: Date) => boolean;
   resetStore: () => void;
-  fetchRemoteCycles: () => Promise<void>;
+  fetchRemoteCycles: (force?: boolean) => Promise<void>;
   logNewCycle: (
     startDate: string | Date,
     endDate?: string | Date,
@@ -115,6 +115,24 @@ export const buildPeriodRuns = (keys: string[]) => {
   }
   if (current.length) runs.push(current);
   return runs;
+};
+
+// Splits dates into runs of consecutive days, one database row each.
+const toStorageRanges = (keys: string[]) => {
+  const ranges: { start_date: string; end_date: string }[] = [];
+  for (const key of [...keys].sort()) {
+    const last = ranges[ranges.length - 1];
+    if (last) {
+      const next = parseDateKey(last.end_date);
+      next.setDate(next.getDate() + 1);
+      if (formatDateKey(next) === key) {
+        last.end_date = key;
+        continue;
+      }
+    }
+    ranges.push({ start_date: key, end_date: key });
+  }
+  return ranges;
 };
 
 const defaultCycleLength = 28;
@@ -190,7 +208,6 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   );
   const [logs, setLogs] = useState<Record<string, LogEntry>>({});
   const [profile, setProfile] = useState<CycleProfile>(defaultProfile);
-  const [hydrated, setHydrated] = useState(false);
   const [daysLate, setDaysLate] = useState<number>(0);
   const [predictionStatus, setPredictionStatus] = useState<string>("");
   const [predictedStarts, setPredictedStarts] = useState<string[]>([]);
@@ -206,17 +223,19 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   // pulling stale (pre-upsert) data from Supabase and wiping local state.
   // The lock is released only after the Supabase upsert settles.
   const saveInFlightRef = useRef(false);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingSavesRef = useRef(0);
+  // Set while there are unsaved, locally toggled dates (onboarding calendar).
+  const hasLocalDraftRef = useRef(false);
 
+  // Clears in-memory state only. It must never write to the database.
   const resetStore = useCallback(() => {
+    hasLocalDraftRef.current = false;
     setPeriodDates({});
     setPredictedDates({});
+    setPredictedStarts([]);
     setLogs({});
     setProfile(defaultProfile);
-    try {
-      saveCycleSnapshot({}, {});
-    } catch {
-      // ignore
-    }
   }, []);
 
   const setSelectedLogDate = useCallback((d: Date | null) => {
@@ -240,25 +259,6 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   );
   const requestLogModal = useCallback(() => {
     setLogModalRequestCount((count) => count + 1);
-  }, []);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const snapshot: any = await loadCycleSnapshot();
-
-        // 🛑 We deleted the line that overwrites periodDates here!
-        // period_cycles is now the ONLY boss of the calendar.
-
-        if (snapshot.logs) setLogs(snapshot.logs);
-        if (snapshot.profile)
-          setProfile((prev) => ({ ...prev, ...snapshot.profile }));
-      } catch {
-        // ignore
-      } finally {
-        setHydrated(true);
-      }
-    })();
   }, []);
 
   const recalcPredictions = useCallback(
@@ -360,49 +360,58 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   const replacePeriodDates = useCallback(
     async (newDates: Record<string, true>) => {
       saveInFlightRef.current = true;
+      pendingSavesRef.current += 1;
+      hasLocalDraftRef.current = false;
 
       setPeriodDates(newDates);
       recalcPredictions(newDates);
 
-      try {
+      const persist = async () => {
         const user = await getCachedAuthUser();
         if (!user) return;
 
-        const keys = Object.keys(newDates);
-        const runs = buildPeriodRuns(keys);
-
-        const rowsToInsert = runs.map((run) => ({
+        // Only strictly consecutive days share a row, so that reloading never
+        // marks a day the user did not log.
+        const rows = toStorageRanges(Object.keys(newDates)).map((range) => ({
           user_id: user.id,
-          start_date: run[0],
-          end_date: run[run.length - 1],
+          ...range,
         }));
 
-        // 1. Delete the old dates
+        const { data: previous, error: readError } = await supabaseClient
+          .from("period_cycles")
+          .select("user_id,start_date,end_date")
+          .eq("user_id", user.id);
+        if (readError) throw readError;
+
         const { error: deleteError } = await supabaseClient
           .from("period_cycles")
           .delete()
           .eq("user_id", user.id);
+        if (deleteError) throw deleteError;
 
-        if (deleteError) {
-          console.error("❌ Supabase Delete Error:", deleteError);
-        }
-
-        // 2. INSERT the new dates (Switched from upsert!)
-        if (rowsToInsert.length > 0) {
-          const { error: insertError } = await supabaseClient
-            .from("period_cycles")
-            .insert(rowsToInsert);
-
-          if (insertError) {
-            console.error("❌ Supabase Insert Error:", insertError);
-          } else {
-            console.log("✅ Successfully forced dates into Supabase!");
+        if (!rows.length) return;
+        const { error: insertError } = await supabaseClient
+          .from("period_cycles")
+          .insert(rows);
+        if (insertError) {
+          // Put the old history back rather than leaving the user with none.
+          if (previous?.length) {
+            await supabaseClient.from("period_cycles").insert(previous);
           }
+          throw insertError;
         }
+      };
+
+      const queued = saveQueueRef.current.then(persist);
+      saveQueueRef.current = queued.catch(() => {});
+      try {
+        await queued;
       } catch (err) {
         console.error("Cloud sync failed:", err);
+        throw err;
       } finally {
-        saveInFlightRef.current = false;
+        pendingSavesRef.current -= 1;
+        saveInFlightRef.current = pendingSavesRef.current > 0;
       }
     },
     [recalcPredictions],
@@ -448,7 +457,9 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   // state is already correct and the cloud will catch up on the next fetch.
   const fetchInFlightRef = useRef(false);
 
-  const fetchRemoteCycles = useCallback(async () => {
+  const fetchRemoteCycles = useCallback(async (force = false) => {
+    if (force) hasLocalDraftRef.current = false;
+    if (hasLocalDraftRef.current) return;
     if (fetchInFlightRef.current || saveInFlightRef.current) return;
     fetchInFlightRef.current = true;
     try {
@@ -465,9 +476,7 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      console.log("📥 Downloaded from Supabase:", data); // Let's prove it arrived!
-
-      if (saveInFlightRef.current) return;
+      if (saveInFlightRef.current || hasLocalDraftRef.current) return;
 
       const next: Record<string, true> = {};
       (data || []).forEach((row: any) => {
@@ -493,45 +502,42 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
     }
   }, [recalcPredictions]);
 
-  const initialFetchDoneRef = useRef(false);
+  // Profile and mood/symptom logs. Reloaded on every sign-in, not just on mount.
+  const loadSnapshot = useCallback(async () => {
+    try {
+      const snapshot = await loadCycleSnapshot();
+      setLogs(snapshot.logs);
+      setProfile((prev) => ({ ...prev, ...snapshot.profile }));
+    } catch (err) {
+      console.error("Failed to load profile and logs:", err);
+    }
+  }, []);
+
   useEffect(() => {
     const { data: authListener } = supabaseClient.auth.onAuthStateChange(
       (event, session) => {
-        if (event === "SIGNED_IN") {
-          // User logged in! Unlock the fetcher and grab their data immediately
-          initialFetchDoneRef.current = false;
-          fetchRemoteCycles();
-        } else if (event === "SIGNED_OUT") {
-          // User logged out. Instantly wipe the screen and reset the lock
+        if (event === "SIGNED_OUT") {
           resetStore();
-          initialFetchDoneRef.current = false;
+        } else if (
+          session &&
+          (event === "SIGNED_IN" || event === "INITIAL_SESSION")
+        ) {
+          // Supabase calls made inside this callback can deadlock; defer them.
+          setTimeout(() => {
+            fetchRemoteCycles();
+            loadSnapshot();
+          }, 0);
         }
       },
     );
     return () => {
       authListener.subscription.unsubscribe();
     };
-  }, [fetchRemoteCycles, resetStore]);
-
-  // ─── Persist logs (NOT periodDates) to cycle-sync on change ────────────────
-  // We only sync logs here — period dates are managed exclusively via
-  // period_cycles / replacePeriodDates to avoid the two-table conflict that
-  // caused the original amnesia bug.
-  useEffect(() => {
-    if (!hydrated) return;
-    (async () => {
-      try {
-        // Pass empty periodDates so saveCycleSnapshot touches only
-        // the logs columns, not period_logs rows.
-        await saveCycleSnapshot({}, logs);
-      } catch {
-        // ignore
-      }
-    })();
-  }, [hydrated, logs]);
+  }, [fetchRemoteCycles, loadSnapshot, resetStore]);
 
   const togglePeriodDate = useCallback((date: Date) => {
     const key = formatDateKey(date);
+    hasLocalDraftRef.current = true;
     setPeriodDates((prev) => {
       if (prev[key]) {
         const next = { ...prev };
@@ -685,6 +691,9 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         [key]: { moods, symptoms },
       }));
+      saveDayLog(key, { moods, symptoms }).catch((err) =>
+        console.error("Failed to save log:", err),
+      );
     },
     [],
   );
@@ -828,9 +837,8 @@ export function CycleDataProvider({ children }: { children: React.ReactNode }) {
   );
 
   useEffect(() => {
-    if (!hydrated) return;
     recalcPredictions();
-  }, [hydrated, periodDates, recalcPredictions]);
+  }, [periodDates, recalcPredictions]);
 
   useEffect(() => {
     const keys = Object.keys(predictedDates).sort(

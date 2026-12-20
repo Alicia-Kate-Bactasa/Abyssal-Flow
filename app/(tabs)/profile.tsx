@@ -59,8 +59,13 @@ export default function ProfileScreen() {
     alert("Profile Updated!");
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setLogoutVisible(false);
+    const { error } = await supabaseClient.auth.signOut();
+    if (error) {
+      alert("Could not log out. Please try again.");
+      return;
+    }
     router.replace("/auth/login");
   };
 

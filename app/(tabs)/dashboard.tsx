@@ -6,6 +6,7 @@ import {
 import { useUser } from "@/hooks/use-user-store";
 import * as Haptics from "expo-haptics";
 import { LinearGradient } from "expo-linear-gradient";
+import { useFocusEffect } from "expo-router";
 import React, {
   useCallback,
   useEffect,
@@ -652,15 +653,12 @@ export default function Dashboard() {
   const [activeDay, setActiveDay] = useState(new Date().getDate());
   const [footerDate, setFooterDate] = useState(new Date());
 
-  useEffect(() => {
-    try {
-      if (typeof setSelectedLogDate === "function") {
-        setSelectedLogDate(footerDate);
-      }
-    } catch {
-      // ignore
-    }
-  }, [footerDate, setSelectedLogDate]);
+  useFocusEffect(
+    useCallback(() => {
+      setSelectedLogDate(footerDate);
+      return () => setSelectedLogDate(null);
+    }, [footerDate, setSelectedLogDate]),
+  );
 
   const cycleStats = getCycleStats();
   const latestPeriodStart = getLatestPeriodStart();
